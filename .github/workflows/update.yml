@@ -1,0 +1,28 @@
+name: Update market data
+
+on:
+  schedule:
+    - cron: '30 21 * * 1-5'   # after the US close, Monday to Friday (UTC)
+    - cron: '30 5 * * 2-6'    # early morning UTC, after Asia has closed
+  workflow_dispatch:           # lets you press a Run button on the Actions page
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Download market data
+        run: python update_markets.py
+      - name: Save it back to the repository
+        run: |
+          git config user.name "market-data-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add markets_data.json
+          git diff --cached --quiet || git commit -m "Update market data $(date -u +%F)"
+          git push
