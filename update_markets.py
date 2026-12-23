@@ -1,12 +1,10 @@
 """Pulls long-run market history for the performance panels on both sites and writes markets_data.json.
 
-Run:    python update_markets.py
-Then:   python build_all.py        (rebuilds both sites, which embed the new data)
-
-Needs an internet connection and nothing else (standard library only).
-Console output is enough to send back if anything fails. The generated markets_data.json does not need to come back.
+This runs automatically every weekday on GitHub (see .github/workflows/update.yml in market_data_repo), so nobody has to run it.
+To test it by hand: python update_markets.py   (needs only an internet connection, standard library only).
 Data comes from Yahoo Finance's public chart endpoint, with Stooq as a fallback for a few indices.
-Prices are index levels in local currency, price return only (no dividends).
+Indices are index levels in local currency, price return only (no dividends).
+The three 'Global' series (MSCI ACWI, MSCI World and global bonds) are tracked through US-listed funds in dollars and use Yahoo's adjusted close, so they are TOTAL return (dividends and bond interest reinvested). That is what makes the portfolio blends on the wealth site fair: bonds earn most of their return as interest.
 It also records each market's latest daily move, which the homepage board shows. Run it once a day after the US close for a fresh board, or weekly if you only care about the panels.
 """
 import json, os, sys, time, urllib.request, urllib.error
@@ -27,28 +25,36 @@ ASSETS = [
     ('tadawul', 'Tadawul (Saudi)', 'Middle East', '^TASI.SR', None),
     ('gold', 'Gold', 'Commodities', 'GC=F', None), ('silver', 'Silver', 'Commodities', 'SI=F', None),
     ('brent', 'Brent crude', 'Commodities', 'BZ=F', None), ('copper', 'Copper', 'Commodities', 'HG=F', None),
+    ('acwi', 'MSCI ACWI', 'Global', 'ACWI', None), ('msciworld', 'MSCI World', 'Global', 'URTH', None),
+    ('globalbond', 'Global bonds', 'Global', 'BNDW', None),
     ('dxy', 'US dollar index', 'Currencies and crypto', 'DX-Y.NYB', None), ('gbpusd', 'GBP/USD', 'Currencies and crypto', 'GBPUSD=X', None),
     ('eurusd', 'EUR/USD', 'Currencies and crypto', 'EURUSD=X', None), ('bitcoin', 'Bitcoin', 'Currencies and crypto', 'BTC-USD', None),
 ]
+# total return series (Yahoo adjusted close), tracked through US-listed funds
+TR = {'acwi': 'iShares MSCI ACWI ETF (ACWI)', 'msciworld': 'iShares MSCI World ETF (URTH)', 'globalbond': 'Vanguard Total World Bond ETF (BNDW), Bloomberg Global Aggregate, USD hedged'}
 UA = {'User-Agent': 'Mozilla/5.0 (compatible; LumleyMarkets/1.0)'}
 
 def http(url, timeout=25):
     req = urllib.request.Request(url, headers=UA)
     return urllib.request.urlopen(req, timeout=timeout).read().decode('utf-8', 'replace')
 
-def parse_yahoo(txt):
+def parse_yahoo(txt, adj=False):
     j = json.loads(txt); r = j['chart']['result'][0]; ts = r['timestamp']; cl = r['indicators']['quote'][0]['close']
+    if adj:
+        ac = (r['indicators'].get('adjclose') or [{}])[0].get('adjclose')
+        if not ac: raise ValueError('no adjusted close in response')
+        cl = ac
     out = []
     for t, c in zip(ts, cl):
         if c is not None and c > 0: out.append((datetime.fromtimestamp(t, timezone.utc).date(), float(c)))
     return out
 
-def yahoo(sym):
+def yahoo(sym, adj=False):
     q = urllib.parse.quote(sym, safe='')
     last = None
     for attempt in range(3):
         for host in ('query1', 'query2'):
-            try: return parse_yahoo(http(f'https://{host}.finance.yahoo.com/v8/finance/chart/{q}?range=5y&interval=1d&includePrePost=false'))
+            try: return parse_yahoo(http(f'https://{host}.finance.yahoo.com/v8/finance/chart/{q}?range=5y&interval=1d&includePrePost=false&events=div%2Csplit'), adj)
             except Exception as e: last = e
         time.sleep(3 * (attempt + 1))
     raise last
@@ -110,7 +116,7 @@ def main():
     got = {}; fails = []
     for aid, name, grp, ysym, ssym in ASSETS:
         series = None; src = None
-        try: series = yahoo(ysym); src = 'yahoo'
+        try: series = yahoo(ysym, aid in TR); src = 'yahoo'
         except Exception as e:
             err = str(e)[:60]
             if ssym:
@@ -128,7 +134,8 @@ def main():
     for aid, name, grp, ysym, ssym in ASSETS:
         if aid not in got: continue
         nm, g, s, src = got[aid]
-        items.append({'id': aid, 'name': nm, 'g': g, 'r': returns(s), 'v': aligned(s, grid), 'last': round(s[-1][1], 2), 'ld': s[-1][0].isoformat(), 'd1': round((s[-1][1] / s[-2][1] - 1) * 100, 2) if len(s) > 1 else None})
+        extra = {'tr': True, 'via': TR[aid]} if aid in TR else {}
+        items.append({**extra, 'id': aid, 'name': nm, 'g': g, 'r': returns(s), 'v': aligned(s, grid), 'last': round(s[-1][1], 2), 'ld': s[-1][0].isoformat(), 'd1': round((s[-1][1] / s[-2][1] - 1) * 100, 2) if len(s) > 1 else None})
     data = {'asof': end.isoformat(), 'generated': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%MZ'), 't': [int(datetime(g.year, g.month, g.day, tzinfo=timezone.utc).timestamp()) for g in grid], 'items': items}
     json.dump(data, open(OUT, 'w'), separators=(',', ':'))
     print(f'\nWrote {OUT} with {len(items)} markets, data to {end}. Now run: python build_all.py')
